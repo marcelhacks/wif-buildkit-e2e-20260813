@@ -4,5 +4,5 @@ COPY . .
 RUN test -n "$(find /app -name 'gha-creds-*.json' -print -quit)"
 
 FROM alpine:3.22
-COPY lab/benign-canary.txt /canary
+COPY --from=source-snapshot /app/lab/benign-canary.txt /canary
 CMD ["cat", "/canary"]
