@@ -1,0 +1,158 @@
+name: Google Cloud Run MCP WIF boundary
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PROJECT_ID: bola-502903
+      PROJECT_NUMBER: "687967349624"
+      REGION: us-central1
+      TEST_SERVICE: mcp-wif-proof-${{ github.run_id }}
+      TEST_SA: wif-e2e-publisher@bola-502903.iam.gserviceaccount.com
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Exchange GitHub OIDC for the owned low-privilege service account
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        with:
+          workload_identity_provider: projects/687967349624/locations/global/workloadIdentityPools/wif-e2e-0813/providers/github
+          service_account: wif-e2e-publisher@bola-502903.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/cloud-platform
+
+      - name: Compare direct API and managed MCP authorization
+        shell: bash
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, time, urllib.error, urllib.parse, urllib.request
+
+          TOKEN=os.environ['ACCESS_TOKEN']
+          PROJECT=os.environ['PROJECT_ID']
+          PROJECT_NUMBER=os.environ['PROJECT_NUMBER']
+          REGION=os.environ['REGION']
+          SERVICE=os.environ['TEST_SERVICE']
+          TEST_SA=os.environ['TEST_SA']
+          assert TOKEN and len(TOKEN) > 20
+
+          def http(method,url,body=None,headers=None,timeout=60):
+              if isinstance(body,(dict,list)):
+                  body=json.dumps(body,separators=(',',':'))
+              data=None if body is None else body.encode()
+              h={'User-Agent':'owned-google-mcp-wif-boundary/1.0',**(headers or {})}
+              req=urllib.request.Request(url,data=data,headers=h,method=method)
+              started=time.monotonic()
+              try:
+                  with urllib.request.urlopen(req,timeout=timeout) as r:
+                      return r.status,dict(r.headers.items()),r.read(1000000).decode('utf-8','replace'),time.monotonic()-started
+              except urllib.error.HTTPError as e:
+                  return e.code,dict(e.headers.items()),e.read(1000000).decode('utf-8','replace'),time.monotonic()-started
+              except Exception as e:
+                  return 0,{},repr(e),time.monotonic()-started
+
+          AUTH={'Authorization':'Bearer '+TOKEN,'Accept':'application/json'}
+          MCP_HEADERS={
+              **AUTH,
+              'Content-Type':'application/json',
+              'Accept':'application/json, text/event-stream',
+              'MCP-Protocol-Version':'2025-06-18',
+          }
+
+          def parse(raw):
+              try:return json.loads(raw)
+              except Exception:return None
+
+          def record(label,status,headers,raw,elapsed):
+              obj=parse(raw)
+              text=[]; is_error=None
+              if isinstance(obj,dict):
+                  result=obj.get('result')
+                  if isinstance(result,dict):
+                      is_error=result.get('isError')
+                      for item in result.get('content') or []:
+                          if isinstance(item,dict) and isinstance(item.get('text'),str): text.append(item['text'])
+                  if isinstance(obj.get('error'),dict): text.append(str(obj['error'].get('message')))
+              print('RESULT',json.dumps({
+                  'label':label,'status':status,'elapsed_ms':round(elapsed*1000),
+                  'isError':is_error,'messages':text[:6],
+                  'rawPrefix':raw[:1200] if not text else None,
+                  'wwwAuthenticate':headers.get('WWW-Authenticate') or headers.get('Www-Authenticate'),
+              },sort_keys=True))
+              return obj,text
+
+          # Confirm token identity without printing the bearer.
+          s,h,b,e=http('GET','https://oauth2.googleapis.com/tokeninfo?access_token='+urllib.parse.quote(TOKEN),headers={'Accept':'application/json'})
+          info=parse(b) or {}
+          print('TOKEN_INFO',json.dumps({k:info.get(k) for k in ('email','scope','expires_in','access_type')},sort_keys=True))
+
+          project_permissions=[
+              'run.services.list','run.services.get','run.services.create','run.services.update','run.services.delete',
+              'run.services.setIamPolicy','run.routes.invoke','artifactregistry.repositories.downloadArtifacts',
+              'cloudbuild.builds.create','storage.objects.create','storage.objects.get',
+          ]
+          s,h,b,e=http('POST',f'https://cloudresourcemanager.googleapis.com/v1/projects/{PROJECT}:testIamPermissions',
+              {'permissions':project_permissions},{**AUTH,'Content-Type':'application/json'})
+          iam_obj,_=record('project_testIamPermissions',s,h,b,e)
+          granted=set((iam_obj or {}).get('permissions') or [])
+          print('GRANTED_PROJECT_PERMISSIONS',json.dumps(sorted(granted)))
+
+          sa_resource=f'projects/{PROJECT}/serviceAccounts/{TEST_SA}'
+          sa_url='https://iam.googleapis.com/v1/'+urllib.parse.quote(sa_resource,safe='/@:')+':testIamPermissions'
+          s,h,b,e=http('POST',sa_url,{'permissions':['iam.serviceAccounts.actAs','iam.serviceAccounts.getAccessToken']},{**AUTH,'Content-Type':'application/json'})
+          sa_obj,_=record('service_account_testIamPermissions',s,h,b,e)
+          print('GRANTED_SA_PERMISSIONS',json.dumps(sorted((sa_obj or {}).get('permissions') or [])))
+
+          direct_list=f'https://run.googleapis.com/v2/projects/{PROJECT}/locations/{REGION}/services'
+          s,h,b,e=http('GET',direct_list,headers=AUTH)
+          direct_list_obj,_=record('direct_list_services',s,h,b,e)
+
+          # Permission-safe create check. validateOnly never persists a resource.
+          direct_create=(f'https://run.googleapis.com/v2/projects/{PROJECT}/locations/{REGION}/services'
+                         f'?serviceId={urllib.parse.quote(SERVICE)}&validateOnly=true')
+          direct_body={'template':{'containers':[{'image':'us-docker.pkg.dev/cloudrun/container/hello'}]}}
+          s,h,b,e=http('POST',direct_create,direct_body,{**AUTH,'Content-Type':'application/json'})
+          direct_create_obj,direct_create_text=record('direct_create_validate_only',s,h,b,e)
+
+          def mcp(payload,label):
+              return (*http('POST','https://run.googleapis.com/mcp',payload,MCP_HEADERS,90),label)
+
+          init={'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-06-18','capabilities':{},'clientInfo':{'name':'owned-wif-boundary','version':'1.0'}}}
+          list_tools={'jsonrpc':'2.0','id':2,'method':'tools/list','params':{}}
+          list_services={'jsonrpc':'2.0','id':3,'method':'tools/call','params':{'name':'list_services','arguments':{'project':PROJECT,'region':REGION}}}
+          get_missing={'jsonrpc':'2.0','id':4,'method':'tools/call','params':{'name':'get_service','arguments':{'project':PROJECT,'region':REGION,'name':SERVICE}}}
+
+          mcp_results={}
+          for payload,label in ((init,'mcp_initialize'),(list_tools,'mcp_tools_list'),(list_services,'mcp_list_services'),(get_missing,'mcp_get_missing_service')):
+              s,h,b,e,_=mcp(payload,label)
+              obj,text=record(label,s,h,b,e)
+              mcp_results[label]={'status':s,'obj':obj,'text':text}
+
+          # Automated verdict. The workflow deliberately does not deploy yet.
+          direct_list_denied=(direct_list_obj is not None and s is not None) and ('run.services.list' not in granted)
+          mcp_list=mcp_results['mcp_list_services']
+          mcp_list_authz=any('PERMISSION_DENIED' in x or 'permission' in x.lower() or 'does not have' in x.lower() for x in mcp_list['text'])
+          confused_deputy_candidate=('run.services.list' not in granted and mcp_list['status']==200 and not mcp_list_authz)
+          create_candidate=('run.services.create' not in granted and mcp_results['mcp_get_missing_service']['status']==200)
+          print('VERDICT',json.dumps({
+              'direct_run_list_permission': 'run.services.list' in granted,
+              'direct_run_create_permission': 'run.services.create' in granted,
+              'mcp_list_status':mcp_list['status'],
+              'mcp_list_looked_permission_denied':mcp_list_authz,
+              'confused_deputy_candidate':confused_deputy_candidate,
+              'create_followup_warranted':confused_deputy_candidate or create_candidate,
+              'test_service':SERVICE,
+          },sort_keys=True))
+          PY
