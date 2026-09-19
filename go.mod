@@ -1,6 +1,6 @@
 module owned-wif-e2e
 
-go 1.23.0
+go 1.25.0
 
 require github.com/tonistiigi/go-actions-cache v0.0.0-20260120203934-54bc28c26fd2
 
@@ -11,7 +11,7 @@ require (
 	github.com/dimchansky/utfbom v1.1.1 // indirect
 	github.com/golang-jwt/jwt/v5 v5.2.2 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
-	golang.org/x/net v0.29.0 // indirect
-	golang.org/x/sync v0.8.0 // indirect
-	golang.org/x/text v0.19.0 // indirect
+	golang.org/x/net v0.55.0 // indirect
+	golang.org/x/sync v0.20.0 // indirect
+	golang.org/x/text v0.37.0 // indirect
 )
